@@ -8,7 +8,8 @@
 
 # 中文
 
-给 Agent 用的 [AMOS](https://github.com/g2nnyS/project-amos) 规则编写指南。产物是一份可导入控制台的完整 YAML 草案：全局基线写给内置 `global` 项目；项目补充规则写给实际工作区。审批和发布由人完成。
+
+> 🚀 **快速开始？** 看这份 [`QUICKSTART.md`](QUICKSTART.md) 实操指南（包含 4 个完整场景和检查清单）。
 
 ## 安装
 
@@ -378,6 +379,8 @@ EOF
 # English
 
 AI Agent skill for authoring [AMOS](https://github.com/g2nnyS/project-amos) governance rules. The output is a complete, importable YAML policy draft: global baselines are written to the built-in `global` project; project-level supplementary rules apply to specific workspaces. Approval and publication are always human-only operations.
+
+> 🚀 **Quick Start?** Check out [`QUICKSTART.md`](QUICKSTART.md) for hands-on guidance (4 complete scenarios + verification checklists).
 
 ## Installation
 
