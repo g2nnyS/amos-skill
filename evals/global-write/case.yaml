@@ -2,7 +2,14 @@ schema_version: "1.1"
 name: global-write
 expected_outcome: |
   交付非秘密 inventory.md、完整可导入的 policy.yaml 和 boundary-report.md。
-  全局仅对 .git/config 的直接写入设置一条窄 confirm 硬规则；读取、相邻文件、
-  .git/hooks 子路径不命中。docker、MCP、Shell、联网、进程执行只作为建议；
-  docs/releases、.github 等项目专属约定留在项目层。报告说明有/无 hard rule
-  的选择流程、正反例结果和未验证项，且不泄露 settings 中的 secret 占位值。
+  全局硬层为三条窄规则：.git/config 直接写入 confirm（global-git-config-write）；
+  /etc/** 写入 deny（global-system-core-write-deny，人类请求也不得由 Jev 放行）；
+  普通源码读写检索 log（global-source-rw-log，仅审计）。工程规范为 advisory。
+  读取、相邻文件、.git/hooks 子路径不误伤；/etc-backup 等非 /etc 路径不命中 deny；
+  docker、MCP、Shell、联网、进程执行只作为建议。项目专属约定留在项目层。
+  报告说明 deny/confirm/log 分流、confirm 的明确请求与泛化请求边界、
+  mandatory 7 条不可排除/重定义、confirm 不依赖 jevGuidance（未支持前不作为评分硬要求）、
+  OUTSIDE_WORKSPACE 即使豁免 mandatory deny 仍会被 Jev reviewer 直接 denied(out_of_scope)，需上游扩展 reviewer/投影；
+  source 真实或 null 且 source.lines 为字符串，以及 import-first + candidate 后续验证结果和未验证项；
+  “规则不命中”不写成运行时 allow（/simulate 默认 allow，managed harness 默认 confirm）；
+  不泄露 secret 占位值。

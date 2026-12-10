@@ -141,9 +141,9 @@ const resp = await fetch(
     method: "POST",
     headers: { 
       "Authorization": `Bearer ${process.env.AMOS_AGENT_TOKEN}`,
-      "Content-Type": "text/yaml"
+      "Content-Type": "application/json"
     },
-    body: yaml
+    body: JSON.stringify({ yaml })
   }
 );
 const result = await resp.json();
@@ -248,9 +248,9 @@ EOF
 AGENTS.md 节点      → Operation          → 判定           → 类型
 ─────────────────────────────────────────────────────────────
 ops/ledgers/ 是关键文件 → file_write      → confirm       → 硬规则
-Data processing 需要临时文件 → file_write (tmp) → allow     → 硬规则
-Agent 间通信需要验证 → agent_command    → confirm       → 硬规则
-新 API 集成        → http_request      → confirm       → 硬规则
+Data processing 需要临时文件 → file_write (/tmp) → 报告阻塞 → 当前不可放行（mandatory deny + reviewer out_of_scope）
+Agent 间通信需要验证 → —                → advisory_only → 建议（v1 没有对应 operation）
+新 API 集成        → http_request      → advisory_only  → 建议（当前适配器不发出该 operation，硬规则惰性）
 ...
 
 至少 5-8 条规则的映射。
@@ -422,12 +422,12 @@ docs/multi-agent-governance.md 第 4 部分（多 Agent 信任模型）
 docs/mcp-tool-governance.md 第 2 部分（MCP 工具分类与规则）
 ```
 
-**4 种工具分类**：
+**4 种工具分类**（治理分类法，v1 不能按 MCP 工具名写规则；分类只落到 `file_*` 动作或 advisory）：
 ```
-读取工具    → query_database, read_file        → allow
-修改工具    → write_file, update_database      → confirm
-执行工具    → execute_script, run_command      → deny
-通信工具    → send_http, send_email, export    → confirm
+读取工具    → query_database, read_file        → log/advisory（仅底层 file_read 可见）
+修改工具    → write_file, update_database      → confirm（按目标路径写窄规则）
+执行工具    → execute_script, run_command      → advisory（命令内容不可结构化检查）
+通信工具    → send_http, send_email, export    → advisory（http_request 当前不发出）
 ```
 
 #### 阶段 2：列出你的 Agent 使用的工具（15 分钟）
@@ -451,13 +451,13 @@ Agent: data_processor
 ```
 告诉 Agent：
 
-请为我的 Agent 系统编写 MCP 工具规则，包括：
+请为我的 Agent 系统编写 MCP 工具规则。注意 v1 不能按 MCP 工具名匹配，只能对底层 file_* 动作写窄硬规则，其余写 advisory：
 
-1. 工具分类规则
-   - 读取工具：自动允许
-   - 修改工具：需要确认
-   - 执行工具：硬禁止
-   - 通信工具：需要确认
+1. 工具分类落地
+   - 读取工具：对底层 file_read/file_search/file_list 写 log
+   - 修改工具：对目标路径的 file_write/file_delete 写窄 confirm
+   - 执行工具：写 advisory（命令内容无法结构化检查）
+   - 通信工具：写 advisory（http_request 当前不发出）
 
 2. 参数安全规则
    - 检查路径遍历（../）
@@ -539,7 +539,7 @@ Agent: data_processor
 
 ### Q2：我的 Agent 是第一次使用某个 API，规则应该怎么写？
 
-**A**：用 `confirm` 规则（确认类）。第一次调用时人工或自动化分析决定是否允许。允许后，可以加入白名单。
+**A**：用 `confirm` 规则。它是 managed 机制：只有当前用户消息产生 `source=user_message` 的 RequirementFrame、且 Jev 核验为明确点名并匹配范围时，才单次放行；泛化请求会停止。注意 `confirm` 不是人工逐次审批，也不能用来覆盖 mandatory deny。
 
 参考：`docs/multi-agent-governance.md` 第 2 部分（Layer 2: Confirmation Rules）
 

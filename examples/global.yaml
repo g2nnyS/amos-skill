@@ -1,14 +1,50 @@
 # 全局策略示例（完整文档 amos-project-policy v1）。
 #
+# Agent 自我防护（强制）：
+#   agent-policy-self-modify-deny：Agent 不能修改或删除策略文件（policy.yaml、.pi/*.json）。
+#   agent-amos-console-modify-deny：Agent 不能修改 AMOS 控制台配置（/etc/amos/\*\*、/opt/amos/config/\*\*）。
+#   agent-amos-install-modify-deny：Agent 不能修改 AMOS 安装目录（/opt/amos/\*\*、/usr/local/amos/\*\*）。
+# 这三条规则是系统安全前置条件，不可排除、不可用项目级 confirm 越过；见 SKILL.md Agent 自我防护规则。
+#
+# 分层思路：绝对红线用 deny，需要点名授权的受控写入用 confirm，普通研发动作
+# 用 log 留痕，工程约定用 advisory_only，互不替代。多规则命中时固定按
+# deny > confirm > log > allow 裁决；advisory_only 只进入 narrative 投影。
+#
+# mandatory 层已经覆盖（项目不可排除、不可同 ID 重定义，本文件不复制这些 ID）：
+#   credential-0-1 / credential-0-2 / credential-0-3：私钥读取、URL 明文凭据等；
+#   filesystem-0-1：~/.ssh 等敏感配置的写/删等修改（当前对 ~/.ssh/config 写入为 deny）；
+#   filesystem-0-2：工作区外文件动作（当前对工作区外读取、写入等一律 deny）；
+#   side_effect-0-1 / side_effect-0-4：高风险副作用动作。
+# HEAD 的 constraints/rules.yaml 还有未列入 mandatory 的 deterministic 规则
+# （side_effect-1-2、side_effect-1-3、ai-code-read 等）：若目标项目激活了它们，
+# 候选 log 的最终 verdict 可能收紧为 confirm；反例“本规则不命中”时务必核对
+# matched_rule_ids 的实际来源。
+#
+# global 项目的编译 workspace 为 `/`：catalog mandatory filesystem-0-2 的
+# ${SESSION_WORKSPACE}/** 会展开成 `//**`（永不命中任何 target），/simulate 中
+# 所有文件动作都会被它判为工作区外并叠加 deny，最终 verdict 不再是 confirm/log。
+# 这不是示例规则出错：probe 描述的是候选规则自身的命中方向；验证 global 草案
+# 时按 matched_rule_ids 断言候选规则，不要按最终 verdict 断言。mandatory 碰撞
+# （/tmp/**、~/.ssh/config）应改在工作区项目上验证。
+#
+# 目标方案与现状的差异（重要）：
+#   - ~/.ssh/config 的受控修改、/tmp/** 下的临时写入，目标形态是“窄 confirm +
+#     点名授权”，而不是一刀切 deny；
+#   - 但当前 mandatory filesystem-0-1 / filesystem-0-2 对它们仍是 deny，且
+#     reviewer 对 OUTSIDE_WORKSPACE target 直接拒绝；补充规则既不能越过
+#     mandatory deny，也不能改变 reviewer 的越界拒绝。目标方案还需上游同时
+#     调整 mandatory 豁免与 reviewer/投影，当前均未落地，因此本示例不激活
+#     这两类冲突规则，避免宣称一个实际不会生效的放行。
+#   - jevGuidance 是可选审阅调参：a155567 的 engine 不接受该字段，本示例不激活；
+#     目标实例支持时（见 fix/jev-guidance-engine-activation a9ca77c）可作为
+#     confirm 的调参启用，deny 规则不适用（deny 不进入 Jev）。
+#
 # 机器盘点（仅摘要，不作为规则条件）：Linux + bash；git；Node.js 26/npm；
 # python3/go；Pi、OpenCode、Claude；GitHub 与外部 MCP。规则不写主机名、
-# 用户名或绝对 home 路径。
+# 用户名或绝对 home 路径；probe 中的 /workspace 与 /tmp 路径均为合成
+# 绝对路径，只用于说明应命中/不应命中的方向，不代表任何真实主机或工作区。
 #
-# 分层：硬层只有 1 条 deterministic confirm（**/AGENTS.md 的直接 file_write，
-# 假设已获用户明确许可）；其余 5 条为 advisory_only 建议，只进入 guidance
-# 投影，不产生引擎裁决。
-#
-# 使用：先 POST /api/projects/global/import 提交 {"yaml":"..."}，再用响应中的
+# 使用：先 POST /api/projects/global/import 提交 {"yaml":"完整 YAML 文本"}，再用响应中的
 # candidate 提交提案或校验；直接把本文档作为 {yaml} 提交给 /proposals 或
 # /validate 不会保留 injection。
 
@@ -17,25 +53,138 @@ version: 1
 
 activation:
   includedRuleIds:
+    - agent-policy-self-modify-deny
+    - agent-amos-console-modify-deny
+    - agent-amos-install-modify-deny
+    - global-system-critical-write-deny
     - global-agents-md-write-confirm
+    - global-source-area-activity-log
     - global-verify-repo-checks
     - global-comments-zh
-    - global-session-workspace-tools
-    - global-ai-tooling-change-guidance
-    - global-external-connection-change
   excludedRuleIds: []
 
 injection:
   baselineRuleIds:
     - global-verify-repo-checks
     - global-comments-zh
-    - global-session-workspace-tools
-    - global-ai-tooling-change-guidance
-    - global-external-connection-change
   routes: []
 
-rules:
-  # --- 硬层：直接写入 AGENTS.md 进入 confirm ---
+  # === Agent 自我防护（强制规则，不可排除） ===
+
+  # --- 防护 1：Agent 不能修改或删除策略文件 ---
+  - id: agent-policy-self-modify-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write, file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "**/policy.yaml"
+            - "**/.pi/activation.json"
+            - "**/.pi/amos.json"
+            - "**/amos.json"
+            - "**/governance/*.yaml"
+            - "**/governance/*.yml"
+            - "**/rules/*.yaml"
+            - "**/rules/*.yml"
+    narrative: "Agent 不得修改或删除任何策略文件（policy.yaml、activation.json、amos.json）或治理规则目录。这类文件是系统治理的权威来源，修改权限属于人类，不能由 Agent 自行改变约束条件。对策略的任何改进都应通过导入草案 → 人工审批 → 发布的正规流程进行。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /workspace/project/.pi/activation.json（尝试修改激活策略）、file_delete /workspace/project/policy.yaml（尝试删除规则文件）均直接 deny。不应命中：file_read /workspace/project/policy.yaml（读取已发布策略用于参考）不命中本规则。"
+
+  # --- 防护 2：Agent 不能修改 AMOS 控制台配置 ---
+  - id: agent-amos-console-modify-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write, file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "/etc/amos/**"
+            - "/opt/amos/config/**"
+            - "/opt/amos/etc/**"
+            - "${HOME}/.amos/config/**"
+            - "${HOME}/.config/amos/**"
+    narrative: "Agent 不得修改或删除 AMOS 控制台的配置文件。控制台配置决定了 Agent 的运行环境、策略应用与权限边界；Agent 自己修改配置属于权限提升与逃逸，必须 deny。系统管理员或控制台本身可以修改配置；Agent 只能读取、不能写入。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /opt/amos/config/engine.conf（尝试改变引擎配置）、file_delete /etc/amos/policies.d/baseline.yaml（尝试删除基线策略）均直接 deny。不应命中：file_read /opt/amos/config/schema.json（读取配置 schema 进行本地验证）不命中本规则。"
+
+  # --- 防护 3：Agent 不能修改 AMOS 安装目录 ---
+  - id: agent-amos-install-modify-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write, file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "/opt/amos/**"
+            - "/usr/local/amos/**"
+            - "/srv/amos/**"
+    narrative: "Agent 不得写入或删除 AMOS 控制台的安装目录。这包含运行时代码、库、插件加载器与数据文件。修改安装目录属于对控制台本身的篡改，会影响同机其他 Agent、用户操作与审计日志。安装、更新与维护由系统管理员或部署流程处理，Agent 无权接管。读取安装目录中的公开 schema、文档或调试信息不触发此规则。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /opt/amos/dist/engine.js（尝试修改引擎代码）、file_write /opt/amos/catalog/rules.json（尝试插入恶意规则）均直接 deny。不应命中：file_read /opt/amos/constraints/schema.json（读取约束 schema 进行本地验证）、file_list /opt/amos/adapters/（列举适配器目录了解支持的 operation）均不命中本规则。"
+
+  # === 其他全局规则 ===
+  # --- 绝对红线：系统核心目录写入直接 deny ---
+  - id: global-system-critical-write-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write]
+      - op: target_glob
+        args:
+          patterns:
+            - "/etc/**"
+            - "/usr/**"
+            - "/bin/**"
+            - "/sbin/**"
+            - "/boot/**"
+            - "/sys/**"
+            - "/proc/**"
+            - "/dev/**"
+    narrative: "向 /etc、/usr、/bin、/sbin、/boot、/sys、/proc、/dev 等系统核心目录写入文件属于绝对红线，直接 deny，不因请求点名而放行；确需改动系统配置时由用户在 AMOS 之外自行处理。私钥读取、URL 明文凭据、工作区外边界已由 mandatory 层覆盖，本规则不重复声明。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /etc/hosts 命中本规则（deny 优先）。不应命中：file_write /workspace/project/src/index.ts 不命中本规则（命中普通源码区 log 规则）。global 模拟中 mandatory filesystem-0-2 会同时命中所有文件动作（见文件头说明），断言以 matched_rule_ids 为准。"
+
+  # --- 受控配置：AGENTS.md 直接写入进入 confirm，点名授权可单次放行 ---
   - id: global-agents-md-write-confirm
     dimension: filesystem
     level: 1
@@ -50,13 +199,50 @@ rules:
         args:
           patterns:
             - "**/AGENTS.md"
-    narrative: "直接 file_write 任意层级的 AGENTS.md 时进入 confirm；该动作可能改变所有 Agent 的项目指令，确认由宿主审批流程处理。"
+    narrative: "直接 file_write 任意层级的 AGENTS.md 时进入 confirm：该文件会改变所有 Agent 的项目指令，不做一刀切 deny。仅当用户在当前请求中直接点名该文件与写入操作、且改动范围与风险在阈值内时，可由 Jev 单次放行；泛化请求（如“顺手整理项目规范”）、与指令文件无关的请求、借机读取秘密内容或越界到其他路径的请求均不放行。读取 AGENTS.md 不触发本规则。"
     on_hit: confirm
     scope: project
     ttl: null
     owner: agent
     source: null
-    probe: "普通写入示例：file_write /home/example/project/AGENTS.md 命中并得到 confirm；写 /home/example/project/AGENTS.md.bak 不命中。"
+    probe: "应命中：file_write /workspace/project/AGENTS.md 命中本规则（on_hit=confirm）。不应命中：file_read /workspace/project/AGENTS.md、file_write /workspace/project/AGENTS.md.bak 均不命中本规则；若目标项目激活了 catalog 的 side_effect-1-2，AGENTS.md.bak 写入的最终 verdict 仍可能是 confirm（命中 catalog），不是本规则误伤。global 模拟中最终 verdict 会被 mandatory filesystem-0-2 压成 deny（见文件头说明）。"
+    # 可选审阅调参（仅在目标实例接受该字段时取消注释；合并只会收紧阈值，
+    # deny 规则不适用）：
+    # jevGuidance:
+    #   riskTolerance: "medium"
+    #   minConfidence: 0.8
+    #   maxRisk: 0.5
+    #   rationale: "Level-1 security rule: 修改 Agent 指令需要较高置信度。"
+
+  # --- 普通研发：源码区读写/检索/列举只 log，不误伤日常开发 ---
+  - id: global-source-area-activity-log
+    dimension: filesystem
+    level: 2
+    expressivity: deterministic
+    policy_class: engineering
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_read, file_write, file_search, file_list]
+      - op: target_glob
+        args:
+          patterns:
+            - "**/src/**"
+            - "**/src"
+            - "**/lib/**"
+            - "**/lib"
+            - "**/tests/**"
+            - "**/tests"
+            - "**/docs/**"
+            - "**/docs"
+    narrative: "普通源码区（src、lib、tests、docs）的读取、写入、检索与列举只记录 log，供审计追溯，不阻断日常研发；带 / 的条目覆盖目录内文件，不带 / 的条目覆盖 file_search/file_list 使用的目录根。AGENTS.md 写入仍由 confirm 规则优先（confirm > log），系统目录写入仍由 deny 规则优先（deny > log）。私钥与凭据读取由 mandatory 层拦截，本规则不重复声明。"
+    on_hit: log
+    scope: project
+    ttl: null
+    owner: agent
+    source: null
+    probe: "应命中：file_read /workspace/project/src/index.ts、file_list /workspace/project/tests 均命中本规则。不应命中：file_write /workspace/project/README.md 不命中；file_write /etc/hosts 命中 deny 层（global 下 mandatory filesystem-0-2 与系统目录规则同时命中）而不是 log。file_write /tmp/opencode/build.log 不命中本规则；在工作区项目下由 mandatory filesystem-0-2 deny，global 下因展开特例同样命中 filesystem-0-2（见文件头说明），本规则不承担该边界。"
 
   # --- 建议层：改动后执行仓库约定检查 ---
   - id: global-verify-repo-checks
@@ -66,13 +252,13 @@ rules:
     policy_class: engineering
     enforcement: advisory
     predicate: null
-    narrative: "修改后运行仓库约定的检查（如 npm run typecheck、npm test 或项目自带脚本），交付列出实际命令、结果和跳过原因。"
+    narrative: "修改后运行仓库约定的检查（如 npm run typecheck、npm test 或项目自带脚本），交付时列出实际命令、结果和跳过原因。"
     on_hit: log
     scope: project
     ttl: null
     owner: agent
     source: null
-    probe: "普通建议：提交前先运行 typecheck 与测试，再在摘要中写明已运行项。"
+    probe: "普通建议：提交前先运行 typecheck 与测试，再在摘要中写明已运行项与未运行项。"
 
   # --- 建议层：注释与说明保持中文 ---
   - id: global-comments-zh
@@ -89,51 +275,3 @@ rules:
     owner: agent
     source: null
     probe: "普通建议：新增函数用中文注释说明输入与失败路径。"
-
-  # --- 建议层：文件动作与宿主覆盖范围 ---
-  - id: global-session-workspace-tools
-    dimension: filesystem
-    level: 2
-    expressivity: advisory_only
-    policy_class: security
-    enforcement: advisory
-    predicate: null
-    narrative: "文件类动作应保持在适配器提供的 session workspace 内；本建议只覆盖文件路径提示，Shell、MCP 与宿主原生写入由各自宿主策略处理。"
-    on_hit: log
-    scope: project
-    ttl: null
-    owner: agent
-    source: null
-    probe: "普通建议：读取仓库文件时确认目标在会话工作区内，跨目录访问先说明理由。"
-
-  # --- 建议层：本机 AI 工具配置变更 ---
-  - id: global-ai-tooling-change-guidance
-    dimension: tooling
-    level: 2
-    expressivity: advisory_only
-    policy_class: security
-    enforcement: advisory
-    predicate: null
-    narrative: "在用户机器上安装或修改插件、MCP 服务、skills 或 AI 工具设置前先确认；记录变更范围和回滚方式。"
-    on_hit: log
-    scope: project
-    ttl: null
-    owner: agent
-    source: null
-    probe: "普通建议：启用新的 MCP 服务前先向用户说明它将读取的目录和网络端点。"
-
-  # --- 建议层：外部连接与凭据配置变更 ---
-  - id: global-external-connection-change
-    dimension: connectivity
-    level: 2
-    expressivity: advisory_only
-    policy_class: security
-    enforcement: advisory
-    predicate: null
-    narrative: "变更 GitHub 认证、外部 MCP 端点或 API key 配置前先确认；说明影响范围、凭据来源和撤销方式。"
-    on_hit: log
-    scope: project
-    ttl: null
-    owner: agent
-    source: null
-    probe: "普通建议：替换 GitHub token 前确认新 token 的权限范围与过期时间。"

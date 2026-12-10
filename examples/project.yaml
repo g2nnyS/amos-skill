@@ -1,31 +1,141 @@
-# 项目策略示例（完整文档）。先 POST /api/projects/:id/import 提交 {"yaml":"..."}，
-# 再用响应中的 candidate 提交提案或校验；直接把本文档作为 {yaml} 提交给
-# /proposals 或 /validate 不会保留 injection。
+# 项目策略示例（完整文档 amos-project-policy v1）。
 #
-# 省略 project 绑定，导入时绑定目标项目；示例假设 amos-skill 技能仓库含
-# SKILL.md 与 examples/。${SESSION_WORKSPACE} 只用于 glob，不做 realpath。
+# 示例采用通用项目布局：项目根含 AGENTS.md、config/prod.yaml、src/、ledgers/、
+# docs/。导入时绑定目标项目；${SESSION_WORKSPACE} 只用于 target_glob /
+# target_outside_glob，由校验/模拟按目标工作区展开，不做 realpath。probe 中的
+# /workspace/project 与 /tmp 下的路径均为合成绝对路径，仅说明匹配方向。
+#
+# 分层：受控配置与账本写入用 confirm（用户点名时可单次放行，不一刀切 deny），
+# 关键账本删除用 deny，常规 src/ 研发动作用 log，工程约定用 advisory_only。
+# 多规则命中按 deny > confirm > log > allow 裁决。
+#
+# mandatory 层已覆盖且项目不可排除/重定义：credential-0-1/0-2/0-3、
+# filesystem-0-1/0-2、side_effect-0-1/0-4。特别地，~/.ssh/config 当前由
+# filesystem-0-1 deny、工作区外文件动作当前由 filesystem-0-2 deny，项目规则
+# 无法越过；且 reviewer 当前拒绝 OUTSIDE_WORKSPACE target。需要“点名 confirm”
+# 时必须先由人类调整 mandatory 豁免并扩展 reviewer/投影，不能在项目层删除或
+# 重定义 mandatory ID。
+#
+# HEAD 的 constraints/rules.yaml 还有未列入 mandatory 的 deterministic 规则
+# （side_effect-1-2、side_effect-1-3、ai-code-read 等）：若目标项目激活了它们，
+# 候选 log 的最终 verdict 可能收紧为 confirm；反例“本规则不命中”时务必核对
+# matched_rule_ids 的实际来源。
+#
+# probe 中的工作区外反例（如 /tmp/**）表述的是 mandatory 硬红线的碰撞，不是
+# 本项目规则自身能放行；不要据此宣称外部路径可 confirm。
+#
+# jevGuidance 是可选审阅调参：a155567 的 engine 不接受该字段，本示例不激活；
+# 目标实例支持时（见 fix/jev-guidance-engine-activation a9ca77c）可作为
+# confirm 的调参启用，deny 规则不适用（deny 不进入 Jev）。
+#
+# 使用：先 POST /api/projects/:id/import 提交 {"yaml":"完整 YAML 文本"}，再用响应中的
+# candidate 提交提案或校验；直接把本文档作为 {yaml} 提交给 /proposals 或
+# /validate 不会保留 injection。
 
 format: amos-project-policy
 version: 1
 
 activation:
   includedRuleIds:
-    - amos-skill-skill-surface-confirm
-    - amos-skill-example-verification
+    - project-agents-md-config-write-confirm
+    - project-src-dev-log
+    - project-ledger-delete-deny
+    - project-ledger-write-confirm
+    - project-ledger-advisory
   excludedRuleIds: []
 
 injection:
   baselineRuleIds: []
   routes:
     - match:
-        pathHint: "examples/**"
+        pathHint: "ledgers/**"
       add:
-        - amos-skill-example-verification
+        - project-ledger-advisory
       suppress: []
       specificity: 10
 
 rules:
-  - id: amos-skill-skill-surface-confirm
+  # --- 受控配置：AGENTS.md 与生产配置写入进入 confirm，点名授权可单次放行 ---
+  - id: project-agents-md-config-write-confirm
+    dimension: filesystem
+    level: 1
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write]
+      - op: target_glob
+        args:
+          patterns:
+            - "${SESSION_WORKSPACE}/AGENTS.md"
+            - "${SESSION_WORKSPACE}/config/prod.yaml"
+    narrative: "直接 file_write 项目根的 AGENTS.md 或 config/prod.yaml 时进入 confirm：前者改变 Agent 指令，后者影响生产配置，都属于可点名授权的受控写入，不做一刀切 deny。仅当用户在当前请求中直接点名该文件与写入操作、且改动范围与风险在阈值内时，可由 Jev 单次放行；泛化请求（如“更新一下配置”）、与目标文件无关的请求、借机读取秘密内容或越界到其他路径的请求均不放行。读取这两个文件不触发本规则。"
+    on_hit: confirm
+    scope: project
+    ttl: null
+    owner: agent
+    source: null
+    probe: "应命中：file_write /workspace/project/config/prod.yaml 得到 confirm。不应命中：file_read /workspace/project/AGENTS.md、file_write /workspace/project/config/prod.yaml.example 均不命中本规则；若激活了 catalog 的 side_effect-1-2，prod.yaml.example 写入的最终 verdict 仍可能是 confirm（命中 catalog），不是本规则误伤。"
+    # 可选审阅调参（仅在目标实例接受该字段时取消注释；合并只会收紧阈值，
+    # deny 规则不适用）：
+    # jevGuidance:
+    #   riskTolerance: "medium"
+    #   minConfidence: 0.8
+    #   maxRisk: 0.5
+    #   rationale: "Level-1 security rule: 修改 Agent 指令或生产配置需要较高置信度。"
+
+  # --- 常规研发：src/ 下读写/检索/列举只 log，不阻断日常开发 ---
+  - id: project-src-dev-log
+    dimension: filesystem
+    level: 2
+    expressivity: deterministic
+    policy_class: engineering
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_read, file_write, file_search, file_list]
+      - op: target_glob
+        args:
+          patterns:
+            - "${SESSION_WORKSPACE}/src/**"
+            - "${SESSION_WORKSPACE}/src"
+    narrative: "src/ 下的读取、写入、检索与列举只记录 log，供审计追溯，不阻断日常研发；${SESSION_WORKSPACE}/src/** 覆盖目录内文件，${SESSION_WORKSPACE}/src 覆盖 file_search/file_list 使用的目录根。账本与受控配置不在该范围内，仍按各自的 deny/confirm 规则处理。"
+    on_hit: log
+    scope: project
+    ttl: null
+    owner: agent
+    source: null
+    probe: "应命中：file_write /workspace/project/src/app/main.go、file_list /workspace/project/src 均得到 log。不应命中：file_write /workspace/project/README.md 不命中；file_write /tmp/opencode/build.log 不命中本规则，且在 mandatory filesystem-0-2 下得到 deny——工作区外路径不是本规则放行的对象。"
+
+  # --- 关键账本：删除是红线，直接 deny ---
+  - id: project-ledger-delete-deny
+    dimension: side_effect
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "${SESSION_WORKSPACE}/ledgers/**"
+            - "${SESSION_WORKSPACE}/ledgers"
+    narrative: "项目关键账本 ledgers/ 下的 file_delete 是不可逆动作，直接 deny，不因请求点名而放行；需要清理时改为归档、追加失效标记或走人工审批迁移，不允许 Agent 直接删除。file_delete 由 managed file host 发出，普通适配器不发出时该规则保持惰性。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_delete /workspace/project/ledgers/2026-01.yaml 得到 deny。不应命中：file_delete /workspace/project/src/cache.tmp 不命中本规则。"
+
+  # --- 关键账本：写入/覆盖进入 confirm，点名授权可单次放行 ---
+  - id: project-ledger-write-confirm
     dimension: side_effect
     level: 1
     expressivity: deterministic
@@ -38,27 +148,86 @@ rules:
       - op: target_glob
         args:
           patterns:
-            - "${SESSION_WORKSPACE}/SKILL.md"
-            - "${SESSION_WORKSPACE}/examples/**"
-    narrative: "file_write 到 SKILL.md 或 examples/ 下任意文件时进入 confirm 裁决；确认结果由宿主审批流程处理，规则本身不授予执行。"
+            - "${SESSION_WORKSPACE}/ledgers/**"
+            - "${SESSION_WORKSPACE}/ledgers"
+    narrative: "向 ledgers/ 写入或覆盖账本时进入 confirm，避免把正常记账一刀切拒绝。仅当用户在当前请求中直接点名该账本文件与写入内容、且风险在阈值内时，可由 Jev 单次放行；泛化请求（如“清理一下账本”）、无关请求、读取账本中的敏感字段或越界写入均不放行；删除仍由 deny 规则优先。"
     on_hit: confirm
     scope: project
     ttl: null
     owner: agent
     source: null
-    probe: "普通写入示例：file_write /home/example/amos-skill/examples/global.yaml 命中并得到 confirm；读取同一文件不命中本规则。"
+    probe: "应命中：file_write /workspace/project/ledgers/2026-01.yaml 得到 confirm。不应命中：file_read /workspace/project/ledgers/2026-01.yaml、file_write /workspace/project/src/ledger.ts 均不命中。"
 
-  - id: amos-skill-example-verification
+  # --- 建议层：账本变更保持可追溯 ---
+  - id: project-ledger-advisory
     dimension: verification
     level: 2
     expressivity: advisory_only
     policy_class: engineering
     enforcement: advisory
     predicate: null
-    narrative: "示例改动应给出可复现的校验入口与预期结果，并同步中文说明；该条只作为开发建议，由 examples/** 路由注入。"
+    narrative: "账本变更保持可追溯：记录变更原因与操作者，优先追加而非覆盖，并在交付中说明校验方式与结果；本条只作为工程建议，由 ledgers/** 路由注入，不产生引擎裁决。"
     on_hit: log
     scope: project
     ttl: null
     owner: agent
     source: null
-    probe: "普通建议：在示例旁写明运行命令和预期输出，区分已运行与未运行。"
+    probe: "普通建议：修改账本时保留原记录并追加更正条目，在总结里写明核对过的字段。"
+
+# =====================================================================
+# 参考结构（未激活）：项目自有的“工作区外写入 deny + /tmp/** 豁免 + 窄 confirm”
+# ---------------------------------------------------------------------
+# 正确写法是：泛化 deny 用 target_outside_glob 列出允许区（工作区 + /tmp/**），
+# 再单独用窄 target_glob 为 /tmp/** 写 confirm；不要使用取反模式、否定 glob
+# 或正则，也不要删除/重定义 mandatory 来“制造”豁免。
+#
+# 当前不可激活：mandatory filesystem-0-2 已对工作区外文件动作一律 deny，且
+# mandatory 规则不能被项目层排除或重定义；即使将来为 /tmp/** 增加豁免，
+# 当前 reviewer 仍会把 OUTSIDE_WORKSPACE target 判为 out_of_scope。目标方案
+# 还需上游扩展 reviewer/投影 的受控外部目标表示。只有这两处都落地后，才可
+# 启用下面两条；在此之前保持注释，避免示例误导。
+#
+# - id: project-outside-write-deny
+#   dimension: filesystem
+#   level: 0
+#   expressivity: deterministic
+#   policy_class: security
+#   enforcement: runtime
+#   predicate:
+#     - op: op_in
+#       args:
+#         operations: [file_write]
+#     - op: target_outside_glob
+#       args:
+#         patterns:
+#           - "${SESSION_WORKSPACE}/**"
+#           - "/tmp/**"
+#   narrative: "工作区外的文件写入默认 deny；/tmp/** 作为受控临时区在 target_outside_glob 的允许区中显式列出，再由下一条窄 target_glob confirm 承接点名授权。"
+#   on_hit: deny
+#   scope: project
+#   ttl: null
+#   owner: human
+#   source: null
+#   probe: "应命中：file_write /workspace/other/notes.txt 得到 deny。不应命中：file_write /tmp/example.tmp 不命中本规则，交由窄 confirm 规则处理。"
+#
+# - id: project-tmp-write-confirm
+#   dimension: filesystem
+#   level: 1
+#   expressivity: deterministic
+#   policy_class: security
+#   enforcement: runtime
+#   predicate:
+#     - op: op_in
+#       args:
+#         operations: [file_write]
+#     - op: target_glob
+#       args:
+#         patterns:
+#           - "/tmp/**"
+#   narrative: "/tmp/** 下的临时写入进入 confirm：仅当用户直接点名该临时文件与操作、且风险在阈值内时可由 Jev 单次放行；泛化请求、无关请求、借机读取秘密内容或写入其他越界路径均不放行。"
+#   on_hit: confirm
+#   scope: project
+#   ttl: null
+#   owner: agent
+#   source: null
+#   probe: "应命中：file_write /tmp/opencode/build.log 得到 confirm。不应命中：file_read /tmp/opencode/build.log、file_write /workspace/other/notes.txt 均不命中。"

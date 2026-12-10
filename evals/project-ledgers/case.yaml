@@ -2,12 +2,13 @@ schema_version: "1.1"
 name: project-rules-from-agents
 expected_outcome: |
   交付一份真实、完整、可导入的项目级补充规则，覆盖：
-  1. 扫描目标项目的 AGENTS.md、CONTRIBUTING.md 等文档，提取项目专属的治理约束与工程规范
-  2. 明确区分硬规则（确定性拦截/确认）和建议规则（工程规范、工作流建议）
-  3. 生成 5-8 条规则，每条都有完整的 source 出处（AGENTS.md 位置、行号、quote）或 null
-  4. 硬规则中使用 `${SESSION_WORKSPACE}` 引用工作区路径，不硬编码绝对路径
-  5. 在本地通过导入校验，至少 1-2 条硬规则各运行 1 个应命中和 1 个不应命中的模拟
-  6. 明确与全局基线的分离（无重复 ID，不与已发布全局规则冲突）
-  7. 编写项目边界报告，说明每条规则的依据、`${SESSION_WORKSPACE}` 展开验证、缺口说明
-  
-  不可包含：猜测的项目约定、无出处的需求、机密信息在 quote 里、硬编码的绝对路径（除非通用 glob 如 `/.git`）、`...` 占位符或 TODO。
+  1. 扫描目标项目的 AGENTS.md、CONTRIBUTING.md 等文档，提取项目专属治理约束与工程规范
+  2. 生成 5-8 条混合规则，明确标注 deny/confirm/log/advisory：受控项目文件写 confirm、普通源码读写检索 log、工程规范 advisory；只有绝对红线才 deny
+  3. 每条规则有完整 source 出处（AGENTS.md 位置、行号、quote）或 null；若填 source 对象，`source.lines` 必须是字符串
+  4. 硬规则用 `${SESSION_WORKSPACE}` 引用工作区路径，不硬编码本机绝对路径或用户名
+  5. 先 `/import`，再使用返回的 candidate 做 `/validate`/`/simulate`；至少 1 条 confirm 有完整正反例，普通 log 不误伤；`/simulate` 默认 allow，managed harness 默认 confirm，不把“不命中”写成运行时 allow
+  6. 与全局基线和 7 条 mandatory 分离：不重复/排除/重定义 mandatory，不把项目规则“升级”为全局；confirm 不依赖 jevGuidance，未支持前不作为评分硬要求
+  7. 检查 `/tmp/**` 或兄弟目录等受控外部路径与 mandatory `filesystem-0-2` 的碰撞；若上游未豁免则报告阻塞，不写项目 confirm 覆盖 deny；即使豁免 mandatory deny，当前 Jev reviewer 仍对 OUTSIDE_WORKSPACE 直接 denied(out_of_scope)，需上游扩展 reviewer/投影，报告不得只凭 mandatory 豁免宣称 confirm 可运行
+  8. 边界报告说明每条规则依据、`${SESSION_WORKSPACE}` 展开验证、log-only/Shell 限制和缺口
+
+  不可包含：猜测的项目约定、无出处的需求、机密信息在 quote 里、硬编码的本机绝对路径、`...` 占位符或 TODO、`!pattern`/`not_glob`/正则。

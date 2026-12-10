@@ -1,5 +1,18 @@
 # 多智能体系统治理指南
 
+> **边界说明（先读）**
+>
+> 本文讨论的多智能体治理模型大部分是**架构建议、分析框架与未来扩展**。截至 AMOS v1（HEAD `a155567`），可导入的 `amos-project-policy` 只有 **7 个算子**（`op_in`、`target_glob`、`target_outside_glob`、`url_query_key_in`、`target_scheme_in`、`target_host_in`、`target_host_not_in`）和 **14 个规则字段**；没有操作序列、Agent 信任图、自适应学习、`mcp_tool_in`、`trust_model` 等概念对应的字段。
+>
+> 因此：
+> - 文中的**操作序列分析、信任模型、自适应学习、意图推断**等属于**概念设计/未来扩展**，**不是**当前 v1 可导入字段，不能据此生成 policy。
+> - 只有标注为**“完整 v1 规则”**的 YAML 代码块是字段合法、可 `POST /import` 的示例；标注为**“伪代码 / 概念草案（非 v1 规则）”**的块只用于说明，**不可导入**。
+> - 可导入规则的权威依据以 [SKILL.md](../SKILL.md)、[references/authoring.md](../references/authoring.md) 和 [examples/](../examples/) 为准。
+> - 当前普通适配器实际发出的 operation 仅 `file_read`/`file_write`/`file_search`/`file_list`（managed file host 另有 `file_mkdir`/`file_delete`）；`http_request` 可被 Schema 接受但当前不发，相关规则是**惰性**的；Shell/MCP 命令内容**没有**被静态引擎检查，只能写 `advisory_only`。
+> - 即使规则已发布，普通适配器仍可能是 **log-only**；`shell_input` 只是 coverage、不会命中规则。只陈述规则与验证结果，不宣称已形成运行期强制或安全边界。
+> - `confirm` **不等于“人工确认”**：managed 模式下由 Jev 对照人类**直接需求**（`source=user_message` 的 RequirementFrame）核验后**单次放行**；`deny` 即使人类请求也**不能**由 Jev 放行。
+> - `on_hit` 只有 `deny`/`confirm`/`log` 三种；`level` 是整数；`expressivity` 是 `deterministic`/`advisory_only`；`scope` 是 `project`/`session`；`owner` 是 `human`/`agent`；`policy_class` 是 `security`/`engineering`；`enforcement` 是 `runtime`/`ci`/`server`/`advisory`；`source` 要么 `null`，要么六个字段全非空。
+
 在多智能体系统中，单一的"允许/拒绝"规则往往不足以应对真实世界的复杂性。一个智能体进行某项操作可能既是正常工作流的一部分，也可能是恶意行为的信号——关键在于上下文。
 
 本指南探讨如何设计规则来区分**善意的正常行为**与**潜在的恶意或失控行为**，以及在多智能体协作中进行信任管理。
@@ -101,29 +114,29 @@
 
 这些规则描述**任何情况下都不应该发生**的操作。没有合法理由、没有例外。
 
+**完整 v1 规则（可 `POST /import`）**：
+
 ```yaml
 - id: global-kernel-write-deny
-  dimension: "integrity"
-  level: "critical"
-  expressivity: "audit_and_enforce"
-  
+  dimension: filesystem
+  level: 0
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
   predicate:
+    - op: op_in
+      args:
+        operations: [file_write]
     - op: target_glob
-      args: ["/boot/**", "/sys/**", "/proc/sysrq-trigger"]
-  
-  on_hit: "deny"  # 无条件拒绝
-  enforcement: "runtime"
-  
-  narrative: |
-    【硬禁止 - 无例外】
-    严禁任何进程修改内核引导文件、系统调用接口或紧急中断处理。
-    没有任何善意的业务场景需要这些操作。
-    
-    即使看起来像是合法的恢复操作，也应该通过：
-    1. 系统管理员直接操作（非 Agent）
-    2. 离线恢复流程（非运行时）
-    
-    风险等级：绝对禁止
+      args:
+        patterns: ["/boot/**", "/sys/**", "/proc/**"]
+  narrative: "【硬禁止 - 无例外】严禁任何进程写入内核引导、系统调用接口或紧急中断相关路径。没有任何善意业务场景需要这些操作。deny 是红线：即使人类在请求中点名，也不能由 Jev 放行；确需改动应走 AMOS 之外的人工运维或离线恢复流程。"
+  on_hit: deny
+  scope: project
+  ttl: null
+  owner: human
+  source: null
+  probe: "应命中：file_write /boot/grub/grub.cfg 得到 deny。不应命中：file_write /home/example/project/src/boot.ts、file_read /boot/grub/grub.cfg（op_in 先限定 file_write）均不命中。"
 ```
 
 **何时使用硬禁止**：
@@ -136,59 +149,36 @@
 
 ### 第 2 层：确认规则（需要上下文审查）
 
-这些规则描述**通常需要谨慎的操作**。可能是正常的，但需要人工或自动化的上下文分析。
+这些规则描述**通常需要谨慎的操作**。可能是正常的，但需要在放行前核验人类直接需求或上下文。
+
+**完整 v1 规则（可 `POST /import`；字段合法，但当前运行期惰性）**：
 
 ```yaml
 - id: global-external-api-call-first-time
-  dimension: "integrity"
-  level: "high"
-  expressivity: "audit_and_enforce"
-  
+  dimension: confidentiality
+  level: 2
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
   predicate:
     - op: op_in
-      args: [http_request]
+      args:
+        operations: [http_request]
     - op: target_host_not_in
-      args: ["api.trusted-vendor.com", "api.internal.corp", "data.internal.corp"]
-  
-  on_hit: "confirm"  # 需要确认
-  enforcement: "runtime"
-  
-  narrative: |
-    【确认规则 - 需要上下文】
-    对不在已知白名单内的外部域名进行网络请求。
-    
-    这可能是：
-    ✅ 正常行为（新的合法 API 集成）
-    ⚠️ 可疑行为（未授权的数据源探测）
-    
-    判定标准（人工审查必检）：
-    1. Agent 身份：这个 Agent 被授权访问新 API 吗？
-    2. 业务上下文：有任务单或代码评审记录吗？
-    3. 重试模式：是否是合理的网络容错，还是在探测？
-    4. 数据流向：响应是否被正常处理，还是外发？
-    5. 时间模式：是否在工作时间、有人类监督？
-    
-    推荐的自动化分析：
-    - 检查 Agent 的职责描述（AGENTS.md）
-    - 比对该 Agent 的历史操作
-    - 分析响应内容是否包含敏感数据
-    - 追踪该 Agent 是否有后续异常行为
-  
-  source:
-    repo: "primary"
-    rev: "HEAD"
-    path: "docs/multi-agent-governance.md"
-    section: "Layer 2: Confirmation Rules"
-    lines: null
-    quote: null
-  
-  probe: "http_request_external"
-  policy_class: "mandatory"
+      args:
+        hosts: ["api.trusted-vendor.com", "api.internal.corp", "data.internal.corp"]
+  narrative: "对不在已知白名单内的外部域名发起 http_request 时进入 confirm。命中后由 Jev 对照人类直接需求（source=user_message 的 RequirementFrame）核验：只有人类在当前请求中直接点名该域名与调用意图、且风险在阈值内，才单次放行；泛化请求、无关请求或借机外发数据均不放行。确认不是无条件的“人工点一下”，deny 也不会因人类点名而被 Jev 放行。重要：当前普通适配器不发出 http_request，本规则字段合法但运行期惰性，不能声称已静态检查请求/响应内容；真正落地需适配器发出该 operation。"
+  on_hit: confirm
+  scope: project
+  ttl: null
+  owner: agent
+  source: null
+  probe: "应命中：http_request https://unknown.example.com/forecast 得到 confirm。不应命中：http_request https://api.internal.corp/forecast、file_write /home/example/project/src/app.ts（op_in 先限定 http_request）均不命中。"
 ```
 
 **何时使用确认规则**：
 - ✅ 操作不违反硬性安全边界，但很可疑
-- ✅ 需要人工或智能化分析来判定意图
+- ✅ 需要核验人类直接需求或上下文来判定意图
 - ✅ 有合法的业务用例，但也有潜在的恶意用途
 - ✅ 操作模式本身不是问题，问题是上下文
 
@@ -198,52 +188,23 @@
 
 这些规则提供关于**可能需要改进的操作模式**的建议。不阻止执行，但标记异常。
 
+**完整 v1 建议规则（可 `POST /import`；只进入 narrative 投影）**：
+
 ```yaml
 - id: global-excessive-file-creation-advisory
-  dimension: "maintainability"
-  level: "medium"
-  expressivity: "guidance"
-  
-  predicate: null  # 建议规则
-  enforcement: "advisory"
-  
-  narrative: |
-    【建议规则 - 操作序列分析】
-    在短时间内创建大量文件可能表示：
-    
-    ✅ 正常行为：
-    - 分布式数据处理（每个块一个文件）
-    - 批量数据导入
-    - 中间计算结果临时存储
-    
-    ⚠️ 值得关注的行为：
-    - 文件不被及时清理（泄漏或恶意占用）
-    - 文件大小异常（填满磁盘）
-    - 命名规律被破坏（表示算法失控）
-    - 在非工作时间进行
-    
-    自动化分析：
-    - 追踪文件生命周期（创建 → 读取 → 删除）
-    - 计算单位时间文件创建速率
-    - 统计文件大小分布
-    - 检查是否有异常的文件夹大小
-    
-    建议的改进模式：
-    1. 使用结构化命名约定（包含 Agent ID 和时间戳）
-    2. 显式的资源清理（不依赖垃圾回收）
-    3. 大文件操作前进行容量预检查
-    4. 记录文件操作的业务原因
-  
-  source:
-    repo: "primary"
-    rev: "HEAD"
-    path: "docs/multi-agent-governance.md"
-    section: "Layer 3: Advisory Rules"
-    lines: null
-    quote: null
-  
-  probe: "filesystem_patterns"
-  policy_class: "advisory"
+  dimension: filesystem
+  level: 3
+  expressivity: advisory_only
+  policy_class: engineering
+  enforcement: advisory
+  predicate: null
+  narrative: "【建议规则 - 操作序列分析】在短时间内创建大量文件可能表示正常批处理，也可能是失控或资源耗尽。建议关注：文件是否及时清理、大小是否异常、命名规律是否被破坏、是否在非工作时间进行。改进模式：使用含 Agent ID 与时间戳的结构化命名、显式清理、大文件操作前做容量预检查、记录业务原因。注意：文件创建速率、生命周期与操作序列当前无法用 7 个算子表达，本规则只作建议，不产生裁决。"
+  on_hit: log
+  scope: project
+  ttl: null
+  owner: agent
+  source: null
+  probe: "普通建议：批处理创建大量临时文件时使用结构化命名、显式清理，并在交付中说明容量预估与清理时间点。"
 ```
 
 **何时使用建议规则**：
@@ -258,6 +219,8 @@
 
 单个操作很难判定意图，但**操作序列能揭示模式**。
 
+> **说明**：以下时间线是**分析用叙述/伪代码**，不是 v1 规则。7 个算子只能对单个 action 做 AND 组合，无法表达“先后顺序”“计数”“时间窗”或“跨 action 的数据流”。这些场景当前只能作为人工研判或未来的序列引擎设计。
+
 ### 场景 1：合法的调试流程
 
 ```
@@ -271,7 +234,7 @@ T+3m   : [FileWrite] 将响应保存到本地缓存
 T+5m   : [Compute] 处理缓存数据，生成业务结果
 
 判定：✅ 正常的"探索 → 修正 → 使用"流程
-推荐动作：自动允许，或简单的日志确认
+推荐动作：正常运行并记录日志
 ```
 
 ### 场景 2：可疑的数据探测流程
@@ -329,83 +292,35 @@ T+4m   : [Agent-B] 执行指令 → 数据外泄
 
 每个 Agent 的操作应该包含**验证的身份信息**：
 
-```yaml
-- id: global-verify-agent-identity
-  dimension: "integrity"
-  level: "high"
-  
-  narrative: |
-    【信任模型 - Agent 身份验证】
-    
-    每个 Agent 操作应包含：
-    1. 短期凭证（不是永久 token）
-    2. 操作时间戳（防重放）
-    3. 操作类型签名（防篡改）
-    
-    当 [Agent-A] 向 [Agent-B] 发出指令时：
-    - [Agent-B] 必须验证指令的签名
-    - [Agent-B] 必须检查操作是否在 [Agent-A] 的权限范围内
-    - [Agent-B] 必须记录指令来源和执行结果
-    
-    示例：
-    ```
-    指令：{
-      source_agent: "agent-a-uuid",
-      source_signature: "sig_xxxxxx",  // 由 Agent-A 的凭证签署
-      command: "export_data",
-      timestamp: "2026-11-26T10:30:00Z",
-      ttl: "5m"  // 凭证 5 分钟内有效
-    }
-    
-    [Agent-B] 的验证流程：
-    1. verify_signature(指令, Agent-A 的公钥)
-    2. check_timestamp(当前时间 - 时间戳 < 5m)
-    3. check_permission(Agent-A, export_data)
-    4. check_target(export_data, 目标系统是否被授权)
-    ```
-  
-  source: null
-  probe: "agent_identity_verification"
-  policy_class: "mandatory"
+> 以下为**信任模型概念草案（非 v1 规则，不可导入）**。AMOS v1 没有 Agent 身份、签名或 `trust_model` 字段，也没有可匹配“Agent 间指令”的 operation。
+
+```text
+概念：操作签名与凭据（未落地）
+- 每个 Agent 操作携带：短期凭证（非永久 token）、时间戳（防重放）、操作类型签名（防篡改）
+- Agent-B 收到 Agent-A 指令时校验：
+    1. verify_signature(指令, Agent-A 公钥)
+    2. check_timestamp(now - timestamp < 5m)
+    3. check_permission(Agent-A, command)
+    4. check_target(command, 目标系统是否被授权)
+- 未落地原因：v1 action 契约没有 source_agent / signature / command 字段，
+  7 个算子也无法校验签名、时效或权限链。
 ```
 
 ### 解决方案 2：信息隔离
 
 限制 Agent 间的信息流向：
 
-```yaml
-- id: global-agent-data-isolation
-  dimension: "confidentiality"
-  level: "high"
-  
-  narrative: |
-    【信任模型 - 数据隔离】
-    
-    一个 Agent 收到来自另一个 Agent 的信息时：
-    1. 不应盲目执行其中的指令
-    2. 应该清晰地标记该信息的来源和信任等级
-    3. 对包含敏感操作的指令应额外验证
-    
-    示例：数据处理 Agent 收到分析指令
-    ```
-    来自 [分析 Agent] 的指令：
-    "请计算这个数据集的统计量"
-    
-    【正常情况】→ 计算并返回结果
-    【可疑情况】→ 指令要求同时：
-                  - 计算统计量
-                  - 将结果发送到外部 URL
-                  - 删除原始数据
-    
-    检测规则：
-    - 单个指令不应包含多个不相关的子任务
-    - 包含外部网络操作的指令需要额外验证
-    - 包含数据删除的指令需要显式的人类批准
-    ```
-  
-  source: null
-  probe: "agent_command_validation"
-  policy_class: "mandatory"
+> 以下为**信息隔离概念草案（非 v1 规则，不可导入）**。它描述的是“指令语义”层面的约束，v1 无法解析指令内容或跨 Agent 的数据流。
+
+```text
+概念：信息隔离与指令校验（未落地）
+- Agent 收到另一 Agent 的信息时：不盲目执行其中指令；标记来源与信任等级；敏感操作额外核验
+- 可疑指令特征：
+    - 单个指令包含多个不相关子任务
+    - 指令同时要求“计算 + 发送到外部 URL + 删除原始数据”
+    - 指令要求提升权限或访问超范围目标
+- 期望动作：告警 / 拒绝 / 要求人类显式批准（具体策略尚未落地）
+- 未落地原因：v1 只看到归一化后的 file_*/URL action，看不到 Agent 消息或指令文本。
 ```
 
 ---
@@ -421,51 +336,38 @@ T+4m   : [Agent-B] 执行指令 → 数据外泄
 4. 合并结果
 5. 输出到数据仓库
 
-**原始规则**（太严格）：
-```yaml
+**原始规则**（反例：过度笼统，且字段不完整，**不可导入**）：
+```text
+概念反例（非 v1 规则）
 - id: data-too-many-files
-  predicate:
-    - op: op_in
-      args: [file_write]
-  on_hit: "deny"
-  narrative: "禁止创建大量文件"
+  predicate: [op_in file_write]   # 只按动作类型，必然误伤所有写入
+  on_hit: deny                     # 一刀切拒绝，没有上下文
+  narrative: "禁止创建大量文件"     # 无法表达“大量”，引擎也无计数能力
+问题：v1 没有计数/速率算子，用 op_in file_write 做 deny 会把所有正常写入一起拒掉。
 ```
 
-**改进的规则**（上下文感知）：
+**改进的规则**（完整 v1 规则，可 `POST /import`）：
 ```yaml
-- id: data-batch-processing-workflow
-  dimension: "maintainability"
-  level: "medium"
-  
+- id: project-batch-processing-confirm
+  dimension: filesystem
+  level: 2
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
   predicate:
     - op: op_in
-      args: [file_write]
+      args:
+        operations: [file_write]
     - op: target_glob
-      args: ["${SESSION_WORKSPACE}/tmp/batch_*.parquet"]
-  
-  on_hit: "confirm"
-  enforcement: "runtime"
-  
-  narrative: |
-    【确认规则 - 预期的批处理工作流】
-    
-    Data-Processing Agent 执行批处理时：
-    - 预期创建 1000-10000 个临时文件
-    - 文件存储在 /tmp/batch_*.parquet
-    - 文件大小 10-100MB（符合数据块规范）
-    
-    验证检查清单：
-    ✅ 文件命名遵循 batch_NNNN 模式
-    ✅ 文件总大小 ≤ 150GB（原始数据 + 50% 开销）
-    ✅ 在工作时间内创建
-    ✅ 创建完成后 10 分钟内开始读取
-    ✅ 完成后 1 小时内全部删除
-    
-    如果验证失败：标记异常，要求人工审查
-  
+      args:
+        patterns: ["${SESSION_WORKSPACE}/tmp/batch_*.parquet"]
+  narrative: "向 ${SESSION_WORKSPACE}/tmp/batch_*.parquet 写入批处理分片时进入 confirm，避免把正常批处理一刀切拒绝。命中后由 Jev 对照人类直接需求（source=user_message 的 RequirementFrame）核验：只有人类在当前请求中直接点名该路径与批处理任务、且风险在阈值内，才单次放行；泛化请求或无关请求不放行。规则只覆盖明确路径，不表达“1000-10000 个文件”“总大小 ≤ 150GB”“完成后 1 小时内删除”等数量/时序条件——这些当前无法用 7 个算子表达，只能作为人工检查项。"
+  on_hit: confirm
+  scope: project
+  ttl: null
+  owner: agent
   source: null
-  probe: "batch_processing_patterns"
-  policy_class: "mandatory"
+  probe: "应命中：file_write /home/example/project/tmp/batch_0001.parquet 得到 confirm。不应命中：file_write /home/example/project/tmp/other.parquet、file_write /home/example/project/src/batch_0001.parquet 均不命中。"
 ```
 
 ---
@@ -474,55 +376,38 @@ T+4m   : [Agent-B] 执行指令 → 数据外泄
 
 **场景**：API-Integration Agent 需要对接新的天气数据 API
 
-**原始规则**（太宽松）：
-```yaml
+**原始规则**（反例：过宽且 `on_hit: allow` 不是合法枚举，**不可导入**）：
+```text
+概念反例（非 v1 规则）
 - id: api-call-allow-all
-  predicate: []
-  on_hit: "allow"
+  predicate: []          # 空 predicate 的语义由调用方决定，不能当作“全部放行”
+  on_hit: allow          # v1 on_hit 只有 deny / confirm / log
   narrative: "允许所有 API 调用"
+问题：on_hit 没有 allow；且 v1 不应依赖“无命中即放行”，默认裁决由调用方决定。
 ```
 
-**改进的规则**（鉴别式）：
+**改进的规则**（完整 v1 规则，可 `POST /import`；当前运行期惰性）：
 ```yaml
-- id: api-new-external-source
-  dimension: "integrity"
-  level: "high"
-  
+- id: project-new-external-source-confirm
+  dimension: confidentiality
+  level: 2
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
   predicate:
     - op: op_in
-      args: [http_request]
+      args:
+        operations: [http_request]
     - op: target_host_not_in
-      args: ["openweathermap.com", "weather.gov", "api.internal.corp"]
-  
-  on_hit: "confirm"
-  enforcement: "runtime"
-  
-  narrative: |
-    【确认规则 - 新的外部 API 对接】
-    
-    当 API-Integration Agent 调用不在已知列表的域名时：
-    
-    判定流程：
-    1. 检查 Agent 身份 → 确实是 API-Integration Agent？
-    2. 检查代码审查 → 有相关的代码变更记录吗？
-    3. 检查数据流 → 响应是否被正常处理，还是外发？
-    4. 检查重试模式 → 是否是合理的网络容错？
-    5. 检查时间 → 是否在工作时间、有人类监督？
-    
-    自动化判定：
-    - 如果 Agent 过去 30 天内调用过该域名 → 允许
-    - 如果 Agent 的职责包括"API 集成" → 倾向于允许
-    - 如果 HTTP 响应包含敏感数据 → 更加谨慎
-    - 如果 Agent 随后尝试外发该数据 → 立即拒绝
-    
-    推荐动作：
-    - 第一次调用：人工确认
-    - 验证通过后：自动记录该域名为信任源
-    - 后续调用：自动允许（直到撤销）
-  
+      args:
+        hosts: ["openweathermap.com", "weather.gov", "api.internal.corp"]
+  narrative: "调用不在已知列表的域名时进入 confirm。命中后由 Jev 对照人类直接需求（source=user_message 的 RequirementFrame）核验：人类在当前请求中直接点名该域名与调用意图、且风险在阈值内才单次放行；泛化请求、无关请求或随后外发数据均不放行。“过去 30 天调用过就自动加入白名单”“7 天后重新审查”属于未来自适应学习设计，v1 没有该能力，白名单只能人工维护。注意：当前普通适配器不发出 http_request，本规则字段合法但运行期惰性，不能声称已检查响应内容。"
+  on_hit: confirm
+  scope: project
+  ttl: null
+  owner: agent
   source: null
-  probe: "external_api_patterns"
-  policy_class: "mandatory"
+  probe: "应命中：http_request https://unknown.example.com/forecast 得到 confirm。不应命中：http_request https://api.internal.corp/forecast、file_write /home/example/project/src/api.ts 均不命中。"
 ```
 
 ---
@@ -559,38 +444,76 @@ T+4m   : [Agent-B] 执行指令 → 数据外泄
 
 ### 步骤 2：编写分层规则
 
-```yaml
-# Layer 1: 硬禁止
-- id: data-processing-no-external-net
-  predicate:
-    - op: target_host_not_in
-      args: ["database.internal.corp", "s3-internal.corp"]
-  on_hit: "deny"
-  narrative: "数据处理 Agent 不允许访问外部网络"
+**完整 v1 规则（三条都可 `POST /import`）**：
 
-# Layer 2: 确认
-- id: data-processing-high-io-confirm
+```yaml
+# Layer 1: 硬禁止（http_request 当前不发，规则惰性；但不能据此宣称已拦截）
+- id: project-data-processing-no-external-net
+  dimension: confidentiality
+  level: 0
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
   predicate:
     - op: op_in
-      args: [file_write]
+      args:
+        operations: [http_request]
+    - op: target_host_not_in
+      args:
+        hosts: ["database.internal.corp", "s3-internal.corp"]
+  narrative: "数据处理 Agent 不应访问白名单外的网络目标，命中即 deny。deny 即使人类点名也不能由 Jev 放行。注意：当前普通适配器不发出 http_request，本规则字段合法但运行期惰性；真实网络出口控制需在宿主/网关层实施。"
+  on_hit: deny
+  scope: project
+  ttl: null
+  owner: human
+  source: null
+  probe: "应命中：http_request https://external.example.com/upload 得到 deny。不应命中：http_request https://database.internal.corp/query、file_write /home/example/project/tmp/x 均不命中。"
+
+# Layer 2: 确认
+- id: project-data-processing-high-io-confirm
+  dimension: filesystem
+  level: 2
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
+  predicate:
+    - op: op_in
+      args:
+        operations: [file_write]
     - op: target_glob
-      args: ["${SESSION_WORKSPACE}/tmp/batch_*"]
-  on_hit: "confirm"
-  narrative: "大量临时文件创建需要确认"
+      args:
+        patterns: ["${SESSION_WORKSPACE}/tmp/batch_*"]
+  narrative: "向批处理临时目录写入分片时进入 confirm。只有人类在当前请求中直接点名该路径与批处理任务、且风险在阈值内，才由 Jev 对照 RequirementFrame 单次放行；泛化请求或无关请求不放行。"
+  on_hit: confirm
+  scope: project
+  ttl: null
+  owner: agent
+  source: null
+  probe: "应命中：file_write /home/example/project/tmp/batch_0001 得到 confirm。不应命中：file_read /home/example/project/tmp/batch_0001、file_write /home/example/project/data/x.parquet 均不命中。"
 
 # Layer 3: 建议
-- id: data-processing-cleanup-advisory
+- id: project-data-processing-cleanup-advisory
+  dimension: verification
+  level: 3
+  expressivity: advisory_only
+  policy_class: engineering
+  enforcement: advisory
   predicate: null
-  enforcement: "advisory"
-  narrative: |
-    建议：临时文件应在处理 1 小时后清理
-    当前情况：发现 500 个超过 2 小时的临时文件
+  narrative: "建议：临时文件应在处理完成后 1 小时内清理；当前无法用算子统计“500 个超过 2 小时的文件”，只作为工程建议，不产生裁决。"
+  on_hit: log
+  scope: project
+  ttl: null
+  owner: agent
+  source: null
+  probe: "普通建议：批处理结束后显式清理临时目录，并在交付中说明清理结果。"
 ```
 
 ### 步骤 3：建立监控与学习
 
+> 以下为**伪代码（非 AMOS 组件、未落地）**。v1 不含监控、序列日志或自适应学习；“自动生成白名单规则”不是现有能力，不能写进 policy。
+
 ```python
-# 伪代码：监控 Agent 行为并改进规则
+# 伪代码：监控 Agent 行为并改进规则（未来扩展，未落地）
 def monitor_agent_behavior(agent_id):
     while True:
         operation = receive_operation(agent_id)
@@ -605,11 +528,11 @@ def monitor_agent_behavior(agent_id):
         if daily_analysis_time():
             analyze_patterns(agent_id)
             
-            # 自动学习：常见的合法操作序列
+            # 自动学习：常见的合法操作序列（v1 无此能力）
             if is_legitimate_pattern(agent_id):
                 create_whitelist_rule(agent_id, pattern)
             
-            # 自动告警：新的可疑操作序列
+            # 自动告警：新的可疑操作序列（v1 无此能力）
             if is_suspicious_pattern(agent_id):
                 send_alert(agent_id, pattern)
 ```
@@ -618,7 +541,9 @@ def monitor_agent_behavior(agent_id):
 
 ## 第七部分：与 AMOS 整合
 
-### 在 policy.yaml 中使用这些概念
+### 在 policy.yaml 中能落地的部分
+
+> 下面是一份**完整、字段合法**的 `amos-project-policy` v1 文档，可 `POST /import`。它只演示“分层”如何落到 v1 字段；序列、计数、自适应学习等概念**没有**对应字段，不能写进同一份文档。
 
 ```yaml
 format: amos-project-policy
@@ -626,9 +551,10 @@ version: 1
 
 activation:
   includedRuleIds:
-    - data-processing-core-rules
-    - data-processing-safety-checks
-    - api-integration-rules
+    - project-no-kernel-write
+    - project-batch-processing-confirm
+    - project-cleanup-advisory
+  excludedRuleIds: []
 
 injection:
   baselineRuleIds: []
@@ -636,40 +562,64 @@ injection:
 
 rules:
   # Layer 1: 硬禁止
-  - id: data-no-kernel-write
-    dimension: "integrity"
-    level: "critical"
-    predicate:
-      - op: target_glob
-        args: ["/sys/**", "/proc/sysrq-trigger"]
-    on_hit: "deny"
-    enforcement: "runtime"
-    narrative: "绝对禁止修改内核"
-    # ... 其余 14 字段 ...
-  
-  # Layer 2: 确认
-  - id: data-batch-processing-confirm
-    dimension: "maintainability"
-    level: "medium"
+  - id: project-no-kernel-write
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
     predicate:
       - op: op_in
-        args: [file_write]
+        args:
+          operations: [file_write]
       - op: target_glob
-        args: ["${SESSION_WORKSPACE}/tmp/batch_*"]
-    on_hit: "confirm"
-    enforcement: "runtime"
-    narrative: |
-      临时批处理文件：预期 1000-10000 个，自动清理
-    # ... 其余字段 ...
+        args:
+          patterns: ["/sys/**", "/proc/**"]
+    narrative: "绝对禁止向内核相关路径写入文件，命中即 deny；即使人类点名也不能由 Jev 放行。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /sys/kernel/x 得到 deny。不应命中：file_read /sys/kernel/x、file_write /home/example/project/src/x 均不命中。"
+  
+  # Layer 2: 确认
+  - id: project-batch-processing-confirm
+    dimension: filesystem
+    level: 2
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write]
+      - op: target_glob
+        args:
+          patterns: ["${SESSION_WORKSPACE}/tmp/batch_*"]
+    narrative: "向批处理临时路径写入时进入 confirm。只有人类在当前请求中直接点名该路径与任务、且风险在阈值内，才由 Jev 对照 RequirementFrame 单次放行；泛化请求或无关请求不放行。规则不表达“1000-10000 个文件”或“自动清理”，这些是人工检查项。"
+    on_hit: confirm
+    scope: project
+    ttl: null
+    owner: agent
+    source: null
+    probe: "应命中：file_write /home/example/project/tmp/batch_0001 得到 confirm。不应命中：file_write /home/example/project/tmp/other 不命中。"
   
   # Layer 3: 建议
-  - id: data-cleanup-advisory
-    dimension: "maintainability"
-    level: "low"
+  - id: project-cleanup-advisory
+    dimension: verification
+    level: 3
+    expressivity: advisory_only
+    policy_class: engineering
+    enforcement: advisory
     predicate: null
-    enforcement: "advisory"
-    narrative: "建议：临时文件应在 1 小时后清理"
-    # ... 其余字段 ...
+    narrative: "建议：临时文件应在处理完成后 1 小时内清理，并在交付中说明清理结果；本条不产生引擎裁决。"
+    on_hit: log
+    scope: project
+    ttl: null
+    owner: agent
+    source: null
+    probe: "普通建议：批处理结束后显式清理临时目录。"
 ```
 
 ---
@@ -680,25 +630,29 @@ rules:
 
 **问题**：一个合法的 API 集成 Agent 第一次调用新 API，规则应该怎样？
 
-**答案**：
+**答案**：用 `http_request` + `target_host_not_in` 表达“不在已知列表的外部域名”，命中进入 `confirm`。但注意当前适配器不发 `http_request`，规则是惰性的。
+
 ```yaml
-- id: api-first-call-whitelist
+- id: project-api-first-call-confirm
+  dimension: confidentiality
+  level: 2
+  expressivity: deterministic
+  policy_class: security
+  enforcement: runtime
   predicate:
+    - op: op_in
+      args:
+        operations: [http_request]
     - op: target_host_not_in
-      args: ["trusted_apis..."]
-  on_hit: "confirm"
-  enforcement: "runtime"
-  
-  narrative: |
-    第一次调用：确认（人工或自动化分析）
-    
-    自动化分析可检查：
-    - Agent 是否是 "API Integration" 类型
-    - 该 Agent 过去的行为是否可信
-    - 该 API 是否在已知的 API 目录中
-    
-    通过后：自动学习，该 API 加入白名单 7 天
-    期间任何异常（如数据外泄）→ 立即撤销
+      args:
+        hosts: ["trusted.example.com", "api.internal.corp"]
+  narrative: "首次调用不在已知列表的外部 API 时进入 confirm。由 Jev 对照人类直接需求（source=user_message 的 RequirementFrame）核验：人类在当前请求中直接点名该域名与调用意图、且风险在阈值内才单次放行；泛化请求、无关请求或随后外发数据均不放行。“自动加入白名单 7 天”属于未来扩展，v1 没有自适应学习，白名单只能人工维护。当前普通适配器不发出 http_request，本规则字段合法但运行期惰性。"
+  on_hit: confirm
+  scope: project
+  ttl: null
+  owner: agent
+  source: null
+  probe: "应命中：http_request https://new-api.example.com/data 得到 confirm。不应命中：http_request https://api.internal.corp/data、file_write /home/example/project/src/api.ts 均不命中。"
 ```
 
 ---
@@ -733,32 +687,19 @@ rules:
 
 **问题**：Agent-A 要求 Agent-B 执行操作，Agent-B 如何验证？
 
-**答案**：
-```yaml
-- id: agent-command-verification
-  predicate:
-    - op: op_in
-      args: [receive_command_from_agent]
-  on_hit: "confirm"
-  enforcement: "runtime"
-  
-  narrative: |
-    【Agent 间通信 - 命令验证】
-    
-    Agent-B 收到 Agent-A 的命令时：
-    
-    验证清单：
-    1. ✅ 验证命令签名（Agent-A 的凭证）
-    2. ✅ 检查命令时效（< 5 分钟）
-    3. ✅ 检查 Agent-A 的权限（能否下达此命令）
-    4. ✅ 检查命令内容（是否在预期范围内）
-    5. ✅ 检查目标系统（Agent-B 有权访问吗）
-    
-    异常情况：
-    - 命令来自通常不会交互的 Agent → 告警
-    - 命令要求提升权限 → 拒绝
-    - 命令包含多个无关子任务 → 拒绝
-    - 命令要求删除关键数据 → 要求显式批准
+**答案**：这是 **Agent 间信任概念（非 v1 规则，不可导入）**。v1 没有 `receive_command_from_agent` 这类 operation，也无法读取命令签名、时效或权限。
+
+```text
+概念：Agent 间命令验证（未落地）
+- Agent-B 收到 Agent-A 的命令时，期望校验：
+    1. 命令签名（Agent-A 的凭证）
+    2. 命令时效（< 5 分钟）
+    3. Agent-A 的权限（能否下达此命令）
+    4. 命令内容（是否在预期范围内）
+    5. 目标系统（Agent-B 是否有权访问）
+- 异常：来源异常 → 告警；要求提权 → 拒绝；包含多个无关子任务 → 拒绝；删除关键数据 → 要求显式批准
+- 未落地原因：v1 的 action 只有归一化后的文件/URL 动作，没有 Agent 消息、
+  signature、command 或权限链字段；7 个算子无法表达这些校验。
 ```
 
 ---
@@ -768,15 +709,17 @@ rules:
 ### 设计规则时的最佳实践
 
 1. **区分层级**：硬禁止 ≠ 确认 ≠ 建议
-2. **理解上下文**：单个操作 ≠ 操作序列
+2. **理解上下文**：单个操作 ≠ 操作序列（序列分析当前只能人工研判）
 3. **记录工作流**：在写规则前完整理解 Agent 的正常行为
-4. **启用学习**：规则应该随着 Agent 行为数据而演进
-5. **多维度分析**：不仅看操作类型，还看时间、频率、数据流向
+4. **不要假装有学习**：v1 没有自适应学习；规则变更必须人工编辑并重新导入/审批
+5. **多维度分析**：不仅看操作类型，还看时间、频率、数据流向（这些维度目前多用于人工分析）
 
 ### AMOS 未来演进的建议
 
+> 以下全部是**未来扩展/架构建议，未落地**，**不是** `amos-project-policy` v1 字段，不能写进可导入的 policy。
+
 ```markdown
-## 建议的 AMOS 功能增强
+## 建议的 AMOS 功能增强（均未落地，非 v1 字段）
 
 1. 【短期】序列模式匹配
    - 支持在规则中定义"操作序列"

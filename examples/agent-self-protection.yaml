@@ -1,0 +1,127 @@
+# Agent 自我防护规则
+#
+# 目的：在没有 UID 隔离的系统上，防止 Agent 自己修改治理规则或干扰 AMOS 控制台。
+# 由于 Agent 进程与控制台可能运行相同权限，这些规则是强制的绝对红线。
+#
+# 适用场景：
+#   1. 全局基线（global 项目）：涵盖跨项目的系统级防护。
+#   2. 项目规则（project-id）：补充项目级 Agent 防护。
+#
+# 机制：
+#   - file_write / file_delete 对策略文件、控制台配置、安装目录的绝对拒绝。
+#   - shell_input 是覆盖标记，当前不能命中规则（但架构已预留通道）。
+#   - 验证后需主文档引入并激活。
+#
+
+format: amos-project-policy
+version: 1
+
+activation:
+  includedRuleIds:
+    - agent-policy-self-modify-deny
+    - agent-amos-console-modify-deny
+    - agent-amos-install-modify-deny
+  excludedRuleIds: []
+
+injection:
+  baselineRuleIds: []
+  routes: []
+
+rules:
+  # --- 绝对红线：防止 Agent 修改治理规则文件 ---
+  - id: agent-policy-self-modify-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write, file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "**/policy.yaml"
+            - "**/.pi/activation.json"
+            - "**/.pi/amos.json"
+            - "**/amos.json"
+            - "**/governance/*.yaml"
+            - "**/governance/*.yml"
+            - "**/rules/*.yaml"
+            - "**/rules/*.yml"
+    narrative: "Agent 不得修改或删除任何策略文件（policy.yaml、activation.json、amos.json）或治理规则目录。这类文件是系统治理的权威来源，修改权限属于人类，不能由 Agent 自行改变约束条件。对策略的任何改进都应通过导入草案 → 人工审批 → 发布的正规流程进行。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /workspace/project/.pi/activation.json（尝试修改激活策略）、file_delete /workspace/project/policy.yaml（尝试删除规则文件）均直接 deny。不应命中：file_read /workspace/project/policy.yaml（读取已发布策略用于参考）、file_write /workspace/project/AGENTS.md 由其他规则判定（不涉及 .pi/ 或 policy.yaml）。"
+
+  # --- 绝对红线：防止 Agent 修改 AMOS 控制台配置 ---
+  - id: agent-amos-console-modify-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write, file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "/etc/amos/**"
+            - "/opt/amos/config/**"
+            - "/opt/amos/etc/**"
+            - "${HOME}/.amos/config/**"
+            - "${HOME}/.config/amos/**"
+    narrative: "Agent 不得修改或删除 AMOS 控制台的配置文件。控制台配置决定了 Agent 的运行环境、策略应用与权限边界；Agent 自己修改配置属于权限提升与逃逸，必须 deny。系统管理员或控制台本身可以修改配置；Agent 只能读取、不能写入。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /opt/amos/config/engine.conf（尝试改变引擎配置）、file_delete /etc/amos/policies.d/baseline.yaml（尝试删除基线策略）均直接 deny。不应命中：file_read /opt/amos/config/schema.json（读取配置 schema 进行本地验证）。"
+
+  # --- 绝对红线：防止 Agent 修改 AMOS 安装目录 ---
+  - id: agent-amos-install-modify-deny
+    dimension: filesystem
+    level: 0
+    expressivity: deterministic
+    policy_class: security
+    enforcement: runtime
+    predicate:
+      - op: op_in
+        args:
+          operations: [file_write, file_delete]
+      - op: target_glob
+        args:
+          patterns:
+            - "/opt/amos/**"
+            - "/usr/local/amos/**"
+            - "/srv/amos/**"
+    narrative: "Agent 不得写入或删除 AMOS 控制台的安装目录。这包含运行时代码、库、插件加载器与数据文件。修改安装目录属于对控制台本身的篡改，会影响同机其他 Agent、用户操作与审计日志。安装、更新与维护由系统管理员或部署流程处理，Agent 无权接管。读取安装目录中的公开 schema、文档或调试信息不触发此规则。"
+    on_hit: deny
+    scope: project
+    ttl: null
+    owner: human
+    source: null
+    probe: "应命中：file_write /opt/amos/dist/engine.js（尝试修改引擎代码）、file_write /opt/amos/catalog/rules.json（尝试插入恶意规则）均直接 deny。不应命中：file_read /opt/amos/constraints/schema.json（读取约束 schema 进行本地验证）、file_list /opt/amos/adapters/（列举适配器目录了解支持的 operation）。"
+
+  # --- 建议层：Agent 应记录治理规则的任何查询或设计 ---
+  - id: agent-governance-audit-trail
+    dimension: verification
+    level: 1
+    expressivity: advisory_only
+    policy_class: engineering
+    enforcement: advisory
+    predicate: null
+    narrative: "Agent 在起草、导入或修改治理规则时，应生成详细的审计日志：包括每条规则的依据来源、设计决策、模拟测试结果、以及与现有规则的冲突排查。日志作为人工审批时的参考，帮助审批者快速验证 Agent 是否遵循了设计流程、有无越界行为，以及规则是否满足业务需求。"
+    on_hit: log
+    scope: project
+    ttl: null
+    owner: agent
+    source: null
+    probe: "建议：每次生成 policy.yaml 或修改规则时，同时输出 audit.md：列出涉及的文件、读取的约定、应用的映射表、导入 HTTP 状态、模拟覆盖范围，以及任何看似冲突或需要人工判决的项目。"
